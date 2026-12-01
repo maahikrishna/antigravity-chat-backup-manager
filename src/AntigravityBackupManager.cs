@@ -38,6 +38,7 @@ namespace AntigravityBackupManager
         [DataMember] public bool IncludeBrain { get; set; }
         [DataMember] public bool IncludeConversations { get; set; }
         [DataMember] public bool IncludeStateFiles { get; set; }
+        [DataMember] public bool ExcludeHeavyCaches { get; set; }
         [DataMember] public bool Paused { get; set; }
 
         // Secondary off-SSD / external drive mirror
@@ -51,6 +52,12 @@ namespace AntigravityBackupManager
         [DataMember] public int CloudIntervalMinutes { get; set; }
         [DataMember] public int CloudMaxZips { get; set; }
 
+        [OnDeserializing]
+        private void OnDeserializing(StreamingContext context)
+        {
+            ExcludeHeavyCaches = true;
+        }
+
         public BackupSettings()
         {
             IntervalMinutes = 1;
@@ -62,6 +69,7 @@ namespace AntigravityBackupManager
             IncludeBrain = true;
             IncludeConversations = true;
             IncludeStateFiles = true;
+            ExcludeHeavyCaches = true;
             Paused = false;
 
             EnableSecondaryMirror = false;
@@ -91,6 +99,7 @@ namespace AntigravityBackupManager
     public class BackupRunResult
     {
         public bool SkippedNoChanges;
+        public bool FastWatcherSkip;
         public string SnapshotName;
         public int TotalFiles;
         public int CopiedFiles;
@@ -110,6 +119,12 @@ namespace AntigravityBackupManager
         public string CloudError;
 
         public List<string> Warnings = new List<string>();
+    }
+
+    public struct FileStamp
+    {
+        public long Length;
+        public DateTime LastWriteTimeUtc;
     }
 
     public class SourceFileEntry
@@ -151,12 +166,34 @@ namespace AntigravityBackupManager
 
     internal static class BackupCore
     {
-        internal const string AppTitle = "Antigravity Chat Backup Manager";
+        internal const string AppTitle = "Antigravity Chat Backup Manager v1.1";
         internal const string RegistryRunName = "AntigravityBackupManager";
         internal const string MetaFileName = ".snapshot_meta.json";
         internal const string SettingsFileName = "backup_settings.json";
         internal const string SetupExeName = "AntigravityBackupSetup.exe";
         internal const string ManagerExeName = "AntigravityBackupManager.exe";
+
+        internal static bool IsExcludedCacheSubdir(string dirFullPath)
+        {
+            if (string.IsNullOrEmpty(dirFullPath)) return false;
+            string norm = dirFullPath.Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
+            if (norm.EndsWith("\\.system_generated\\steps")) return true;
+            if (norm.EndsWith("\\.system_generated\\tasks")) return true;
+            if (norm.EndsWith("\\.tempmediastorage")) return true;
+            if (norm.EndsWith("\\browser")) return true;
+            return false;
+        }
+
+        internal static bool IsExcludedCachePath(string fullPath)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return false;
+            string norm = fullPath.Replace('/', '\\').ToLowerInvariant();
+            if (norm.Contains("\\.system_generated\\steps\\") || norm.EndsWith("\\.system_generated\\steps")) return true;
+            if (norm.Contains("\\.system_generated\\tasks\\") || norm.EndsWith("\\.system_generated\\tasks")) return true;
+            if (norm.Contains("\\.tempmediastorage\\") || norm.EndsWith("\\.tempmediastorage")) return true;
+            if (norm.Contains("\\browser\\") || norm.EndsWith("\\browser")) return true;
+            return false;
+        }
 
         internal static string DefaultInstallDir
         {
@@ -727,6 +764,7 @@ namespace AntigravityBackupManager
         private ComboBox _cmbCloudDrive;
         private TextBox _txtNewCloudDir;
         private NumericUpDown _numNewInterval;
+        private CheckBox _chkNewExcludeCaches;
         private CheckBox _chkNewAutoStart;
         private CheckBox _chkNewShortcut;
 
@@ -1031,6 +1069,12 @@ namespace AntigravityBackupManager
             _numNewInterval.Location = new Point(178, 223);
             _numNewInterval.Width = 70;
 
+            _chkNewExcludeCaches = new CheckBox();
+            _chkNewExcludeCaches.Text = "Skip heavy temp/tool caches (steps, tasks, tempmedia, browser)";
+            _chkNewExcludeCaches.Checked = true;
+            _chkNewExcludeCaches.Location = new Point(265, 225);
+            _chkNewExcludeCaches.AutoSize = true;
+
             _chkNewAutoStart = new CheckBox();
             _chkNewAutoStart.Text = "Start silently in System Tray when Windows boots (no terminal popup)";
             _chkNewAutoStart.Checked = true;
@@ -1057,6 +1101,7 @@ namespace AntigravityBackupManager
             _pnlNew.Controls.Add(btnBrowseC);
             _pnlNew.Controls.Add(lblInt);
             _pnlNew.Controls.Add(_numNewInterval);
+            _pnlNew.Controls.Add(_chkNewExcludeCaches);
             _pnlNew.Controls.Add(_chkNewAutoStart);
             _pnlNew.Controls.Add(_chkNewShortcut);
 
@@ -1390,6 +1435,7 @@ namespace AntigravityBackupManager
             BackupSettings s = new BackupSettings();
             s.IntervalMinutes = (int)_numNewInterval.Value;
             s.DestinationDir = primary;
+            s.ExcludeHeavyCaches = _chkNewExcludeCaches.Checked;
             s.EnableSecondaryMirror = _chkNewEnableSecondary.Checked && !string.IsNullOrEmpty((_txtNewSecondaryDir.Text ?? "").Trim());
             s.SecondaryMirrorDir = (_txtNewSecondaryDir.Text ?? "").Trim();
             s.EnableCloudBackup = _chkNewEnableCloud.Checked && !string.IsNullOrEmpty((_txtNewCloudDir.Text ?? "").Trim());
@@ -1547,6 +1593,16 @@ namespace AntigravityBackupManager
         private Thread _showListenerThread;
         private volatile bool _disposing = false;
 
+        // v1.1 FileSystemWatcher & in-memory snapshot index
+        private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
+        private volatile bool _hasPendingFsChanges = true;
+        private DateTime _lastSafetyScanUtc = DateTime.MinValue;
+        private Dictionary<string, FileStamp> _prevSnapIndex = null;
+        private string _prevSnapIndexDir = null;
+        private Dictionary<string, FileStamp> _secondaryMirrorIndex = null;
+        private string _secondaryMirrorIndexDir = null;
+        private int _consecutiveIdleSkips = 0;
+
         // UI Controls
         private Panel _statusBanner;
         private Label _lblStatusTitle;
@@ -1584,6 +1640,7 @@ namespace AntigravityBackupManager
         private CheckBox _chkBrain;
         private CheckBox _chkConversations;
         private CheckBox _chkStateFiles;
+        private CheckBox _chkExcludeCaches;
         private CheckBox _chkAutoStart;
         private Button _btnRefreshDrives;
         private Button _btnSaveSettings;
@@ -1618,8 +1675,9 @@ namespace AntigravityBackupManager
             _uiTimer.Start();
 
             StartShowListener();
+            StartFileWatchers();
 
-            AppendLog("Started in " + (startMinimized ? "silent background tray mode" : "GUI mode") + ".");
+            AppendLog("Started v1.1 in " + (startMinimized ? "silent background tray mode" : "GUI mode") + " (FileSystemWatcher active).");
             AppendLog("Primary snapshots: " + _settings.DestinationDir);
             if (_settings.EnableSecondaryMirror) AppendLog("Secondary off-SSD mirror: " + _settings.SecondaryMirrorDir);
             if (_settings.EnableCloudBackup) AppendLog("Cloud .zip backup: " + _settings.CloudBackupDir);
@@ -1670,6 +1728,79 @@ namespace AntigravityBackupManager
             });
             _showListenerThread.IsBackground = true;
             _showListenerThread.Start();
+        }
+
+        private void StartFileWatchers()
+        {
+            DisposeFileWatchers();
+            _hasPendingFsChanges = true;
+
+            try
+            {
+                if (_settings.IncludeBrain)
+                {
+                    AddWatcher(Path.Combine(BackupCore.AntigravityRoot, "brain"), true);
+                }
+                if (_settings.IncludeConversations)
+                {
+                    AddWatcher(Path.Combine(BackupCore.AntigravityRoot, "conversations"), true);
+                }
+                if (_settings.IncludeStateFiles)
+                {
+                    AddWatcher(BackupCore.AntigravityRoot, false);
+                }
+            }
+            catch { }
+        }
+
+        private void AddWatcher(string dirPath, bool includeSubdirs)
+        {
+            if (!Directory.Exists(dirPath)) return;
+            FileSystemWatcher fsw = new FileSystemWatcher(dirPath);
+            fsw.IncludeSubdirectories = includeSubdirs;
+            fsw.InternalBufferSize = 65536;
+            fsw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size;
+            fsw.Changed += OnWatcherEvent;
+            fsw.Created += OnWatcherEvent;
+            fsw.Deleted += OnWatcherEvent;
+            fsw.Renamed += OnWatcherRenamed;
+            fsw.Error += OnWatcherError;
+            fsw.EnableRaisingEvents = true;
+            _watchers.Add(fsw);
+        }
+
+        private void OnWatcherEvent(object sender, FileSystemEventArgs e)
+        {
+            if (_settings.ExcludeHeavyCaches && BackupCore.IsExcludedCachePath(e.FullPath)) return;
+            _hasPendingFsChanges = true;
+        }
+
+        private void OnWatcherRenamed(object sender, RenamedEventArgs e)
+        {
+            if (_settings.ExcludeHeavyCaches &&
+                BackupCore.IsExcludedCachePath(e.FullPath) &&
+                BackupCore.IsExcludedCachePath(e.OldFullPath)) return;
+            _hasPendingFsChanges = true;
+        }
+
+        private void OnWatcherError(object sender, ErrorEventArgs e)
+        {
+            _hasPendingFsChanges = true;
+            _lastSafetyScanUtc = DateTime.MinValue;
+        }
+
+        private void DisposeFileWatchers()
+        {
+            foreach (FileSystemWatcher fsw in _watchers)
+            {
+                try
+                {
+                    fsw.EnableRaisingEvents = false;
+                    fsw.Dispose();
+                }
+                catch { }
+            }
+            _watchers.Clear();
         }
 
         private void InitializeIcons()
@@ -1981,13 +2112,18 @@ namespace AntigravityBackupManager
 
             _chkConversations = new CheckBox();
             _chkConversations.Text = "Conversations (.db / .pb Threads)";
-            _chkConversations.Location = new Point(250, 138);
+            _chkConversations.Location = new Point(228, 138);
             _chkConversations.AutoSize = true;
 
             _chkStateFiles = new CheckBox();
             _chkStateFiles.Text = "Summaries & State DB";
-            _chkStateFiles.Location = new Point(510, 138);
+            _chkStateFiles.Location = new Point(455, 138);
             _chkStateFiles.AutoSize = true;
+
+            _chkExcludeCaches = new CheckBox();
+            _chkExcludeCaches.Text = "Skip heavy temp caches (steps/tasks/browser)";
+            _chkExcludeCaches.Location = new Point(620, 138);
+            _chkExcludeCaches.AutoSize = true;
 
             // Row 5: AutoStart + Refresh Drives + Save
             _chkAutoStart = new CheckBox();
@@ -2057,6 +2193,7 @@ namespace AntigravityBackupManager
             grpSettings.Controls.Add(_chkBrain);
             grpSettings.Controls.Add(_chkConversations);
             grpSettings.Controls.Add(_chkStateFiles);
+            grpSettings.Controls.Add(_chkExcludeCaches);
             grpSettings.Controls.Add(_chkAutoStart);
             grpSettings.Controls.Add(lblPortableHint);
             grpSettings.Controls.Add(_btnRefreshDrives);
@@ -2202,6 +2339,7 @@ namespace AntigravityBackupManager
             _chkBrain.Checked = _settings.IncludeBrain;
             _chkConversations.Checked = _settings.IncludeConversations;
             _chkStateFiles.Checked = _settings.IncludeStateFiles;
+            _chkExcludeCaches.Checked = _settings.ExcludeHeavyCaches;
             _chkAutoStart.Checked = BackupCore.IsAutoStartEnabled();
 
             ApplyDriveSelectionsFromTextboxes();
@@ -2342,12 +2480,18 @@ namespace AntigravityBackupManager
             _settings.IncludeBrain = _chkBrain.Checked;
             _settings.IncludeConversations = _chkConversations.Checked;
             _settings.IncludeStateFiles = _chkStateFiles.Checked;
+            _settings.ExcludeHeavyCaches = _chkExcludeCaches.Checked;
 
             BackupCore.SaveSettings(BackupCore.DefaultSettingsPath, _settings);
             BackupCore.SetAutoStart(_chkAutoStart.Checked, Application.ExecutablePath);
 
             if (_settings.EnableSecondaryMirror) BackupCore.SyncPortableSetupToFolder(_settings.SecondaryMirrorDir);
             if (_settings.EnableCloudBackup) BackupCore.SyncPortableSetupToFolder(_settings.CloudBackupDir);
+
+            _prevSnapIndex = null;
+            _secondaryMirrorIndex = null;
+            _lastSafetyScanUtc = DateTime.MinValue;
+            StartFileWatchers();
 
             _nextBackupTime = DateTime.Now.AddMinutes(_settings.IntervalMinutes);
             _nextSecondarySync = DateTime.Now.AddSeconds(5);
@@ -2431,10 +2575,23 @@ namespace AntigravityBackupManager
                         {
                             if (res.SkippedNoChanges)
                             {
-                                AppendLog(string.Format("Checked ({0:0.00}s): No changes since last snapshot.", res.DurationSeconds));
+                                if (res.FastWatcherSkip)
+                                {
+                                    _consecutiveIdleSkips++;
+                                    if (_consecutiveIdleSkips == 1 || _consecutiveIdleSkips % 10 == 0)
+                                    {
+                                        AppendLog(string.Format("Idle check ({0:0.000}s via watcher): 0 changes.", res.DurationSeconds));
+                                    }
+                                }
+                                else
+                                {
+                                    _consecutiveIdleSkips = 0;
+                                    AppendLog(string.Format("Checked ({0:0.00}s): No changes since last snapshot.", res.DurationSeconds));
+                                }
                             }
                             else
                             {
+                                _consecutiveIdleSkips = 0;
                                 _lastBackupTime = DateTime.Now;
                                 AppendLog(string.Format(
                                     "Snapshot {0} ({1:0.00}s) | Files: {2} (Copied: {3} [{4}], Linked: {5}, Skipped: {6})",
@@ -2488,11 +2645,40 @@ namespace AntigravityBackupManager
 
             CleanupIncompleteSnapshots(destRoot);
             string prevSnapDir = FindLatestSnapshotDir(destRoot);
-            string legacyBrainSeed = (prevSnapDir == null) ? FindLatestLegacyBrainBackupDir(destRoot) : null;
 
+            bool needSecondaryFirstSync = _settings.EnableSecondaryMirror && !string.IsNullOrEmpty(_settings.SecondaryMirrorDir) && _secondaryMirrorIndex == null;
+            bool needCloudFirstSync = _settings.EnableCloudBackup && !string.IsNullOrEmpty(_settings.CloudBackupDir) && !HasAnyCloudZip(_settings.CloudBackupDir);
+            bool safetyRescanDue = (DateTime.UtcNow - _lastSafetyScanUtc).TotalMinutes >= 30.0;
+
+            // Fast watcher path: 0 disk crawls when no changes occurred and indexes are warm
+            if (!forceSnapshot && !forceRemoteTargets &&
+                !needSecondaryFirstSync && !needCloudFirstSync &&
+                !safetyRescanDue && !_hasPendingFsChanges &&
+                prevSnapDir != null && _prevSnapIndex != null &&
+                string.Equals(_prevSnapIndexDir, prevSnapDir, StringComparison.OrdinalIgnoreCase))
+            {
+                sw.Stop();
+                result.SkippedNoChanges = true;
+                result.FastWatcherSkip = true;
+                result.DurationSeconds = sw.Elapsed.TotalSeconds;
+                return result;
+            }
+
+            // Reset change flag BEFORE scanning so concurrent edits during backup trigger the next cycle
+            _hasPendingFsChanges = false;
+            _lastSafetyScanUtc = DateTime.UtcNow;
+
+            string legacyBrainSeed = (prevSnapDir == null) ? FindLatestLegacyBrainBackupDir(destRoot) : null;
             List<SourceFileEntry> sourceFiles = CollectSourceFiles();
 
-            bool primaryNeedsBackup = forceSnapshot || prevSnapDir == null || HasChangesComparedToSnapshot(sourceFiles, prevSnapDir);
+            if (prevSnapDir != null &&
+                (_prevSnapIndex == null || !string.Equals(_prevSnapIndexDir, prevSnapDir, StringComparison.OrdinalIgnoreCase)))
+            {
+                _prevSnapIndex = BuildDirectoryIndex(prevSnapDir);
+                _prevSnapIndexDir = prevSnapDir;
+            }
+
+            bool primaryNeedsBackup = forceSnapshot || prevSnapDir == null || HasChangesComparedToIndex(sourceFiles, _prevSnapIndex);
             if (!primaryNeedsBackup)
             {
                 result.SkippedNoChanges = true;
@@ -2514,7 +2700,9 @@ namespace AntigravityBackupManager
                 bool sameVolumeAsLegacy = legacyBrainSeed != null &&
                     string.Equals(Path.GetPathRoot(snapDir), Path.GetPathRoot(legacyBrainSeed), StringComparison.OrdinalIgnoreCase);
 
+                Dictionary<string, FileStamp> newIndex = new Dictionary<string, FileStamp>(sourceFiles.Count, StringComparer.OrdinalIgnoreCase);
                 HashSet<string> createdDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
                 foreach (SourceFileEntry srcInfo in sourceFiles)
                 {
                     result.TotalFiles++;
@@ -2529,26 +2717,37 @@ namespace AntigravityBackupManager
                         }
 
                         bool linked = false;
-                        string seedFile = null;
-                        if (sameVolumeAsPrev)
+                        if (sameVolumeAsPrev && _prevSnapIndex != null)
                         {
-                            seedFile = Path.Combine(prevSnapDir, relPath);
-                        }
-                        else if (sameVolumeAsLegacy && relPath.StartsWith("brain\\", StringComparison.OrdinalIgnoreCase))
-                        {
-                            seedFile = Path.Combine(legacyBrainSeed, relPath.Substring("brain\\".Length));
-                        }
-
-                        if (seedFile != null && File.Exists(seedFile))
-                        {
-                            FileInfo prevInfo = new FileInfo(seedFile);
-                            if (prevInfo.Length == srcInfo.Length &&
-                                Math.Abs((srcInfo.LastWriteTimeUtc - prevInfo.LastWriteTimeUtc).TotalSeconds) <= 2.0)
+                            FileStamp prevStamp;
+                            if (_prevSnapIndex.TryGetValue(relPath, out prevStamp) &&
+                                prevStamp.Length == srcInfo.Length &&
+                                Math.Abs((srcInfo.LastWriteTimeUtc - prevStamp.LastWriteTimeUtc).TotalSeconds) <= 2.0)
                             {
+                                string seedFile = Path.Combine(prevSnapDir, relPath);
                                 if (NativeMethods.CreateHardLinkW(dstPath, seedFile, IntPtr.Zero))
                                 {
                                     linked = true;
                                     result.LinkedFiles++;
+                                    newIndex[relPath] = prevStamp;
+                                }
+                            }
+                        }
+                        else if (sameVolumeAsLegacy && relPath.StartsWith("brain\\", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string seedFile = Path.Combine(legacyBrainSeed, relPath.Substring("brain\\".Length));
+                            if (File.Exists(seedFile))
+                            {
+                                FileInfo prevInfo = new FileInfo(seedFile);
+                                if (prevInfo.Length == srcInfo.Length &&
+                                    Math.Abs((srcInfo.LastWriteTimeUtc - prevInfo.LastWriteTimeUtc).TotalSeconds) <= 2.0)
+                                {
+                                    if (NativeMethods.CreateHardLinkW(dstPath, seedFile, IntPtr.Zero))
+                                    {
+                                        linked = true;
+                                        result.LinkedFiles++;
+                                        newIndex[relPath] = new FileStamp { Length = srcInfo.Length, LastWriteTimeUtc = srcInfo.LastWriteTimeUtc };
+                                    }
                                 }
                             }
                         }
@@ -2560,6 +2759,7 @@ namespace AntigravityBackupManager
                             {
                                 result.CopiedFiles++;
                                 result.CopiedBytes += srcInfo.Length;
+                                newIndex[relPath] = new FileStamp { Length = srcInfo.Length, LastWriteTimeUtc = srcInfo.LastWriteTimeUtc };
                             }
                             else
                             {
@@ -2587,13 +2787,16 @@ namespace AntigravityBackupManager
                 meta.DurationSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2);
                 BackupCore.SaveJson(Path.Combine(snapDir, BackupCore.MetaFileName), meta);
 
+                _prevSnapIndex = newIndex;
+                _prevSnapIndexDir = snapDir;
+
                 PruneOldSnapshots(destRoot, _settings.MaxSnapshots);
             }
 
             // Secondary Off-SSD Mirror sync
             if (_settings.EnableSecondaryMirror && !string.IsNullOrEmpty(_settings.SecondaryMirrorDir))
             {
-                if (forceRemoteTargets || DateTime.Now >= _nextSecondarySync)
+                if (forceRemoteTargets || _secondaryMirrorIndex == null || DateTime.Now >= _nextSecondarySync)
                 {
                     _nextSecondarySync = DateTime.Now.AddMinutes(_settings.SecondaryIntervalMinutes);
                     try
@@ -2636,33 +2839,33 @@ namespace AntigravityBackupManager
             return result;
         }
 
-        private static void SyncSecondaryMirror(List<SourceFileEntry> sourceFiles, string secondaryRoot, BackupRunResult result)
+        private void SyncSecondaryMirror(List<SourceFileEntry> sourceFiles, string secondaryRoot, BackupRunResult result)
         {
             string mirrorDir = Path.Combine(secondaryRoot, "Latest");
             Directory.CreateDirectory(mirrorDir);
 
-            HashSet<string> expected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (_secondaryMirrorIndex == null || !string.Equals(_secondaryMirrorIndexDir, mirrorDir, StringComparison.OrdinalIgnoreCase))
+            {
+                _secondaryMirrorIndex = BuildDirectoryIndex(mirrorDir);
+                _secondaryMirrorIndexDir = mirrorDir;
+            }
+
+            HashSet<string> expectedRel = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             HashSet<string> createdDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             foreach (SourceFileEntry item in sourceFiles)
             {
                 try
                 {
-                    string dstPath = Path.Combine(mirrorDir, item.RelPath);
-                    expected.Add(dstPath);
-
-                    bool needCopy = !File.Exists(dstPath);
-                    if (!needCopy)
-                    {
-                        FileInfo dstInfo = new FileInfo(dstPath);
-                        if (dstInfo.Length != item.Length ||
-                            Math.Abs((item.LastWriteTimeUtc - dstInfo.LastWriteTimeUtc).TotalSeconds) > 2.0)
-                        {
-                            needCopy = true;
-                        }
-                    }
+                    expectedRel.Add(item.RelPath);
+                    FileStamp existingStamp;
+                    bool needCopy = !_secondaryMirrorIndex.TryGetValue(item.RelPath, out existingStamp) ||
+                                    existingStamp.Length != item.Length ||
+                                    Math.Abs((item.LastWriteTimeUtc - existingStamp.LastWriteTimeUtc).TotalSeconds) > 2.0;
 
                     if (needCopy)
                     {
+                        string dstPath = Path.Combine(mirrorDir, item.RelPath);
                         string parent = Path.GetDirectoryName(dstPath);
                         if (!string.IsNullOrEmpty(parent) && createdDirs.Add(parent))
                         {
@@ -2672,24 +2875,29 @@ namespace AntigravityBackupManager
                         if (BackupCore.TryCopyShared(item.FullName, dstPath, item.LastWriteTimeUtc, out err))
                         {
                             result.SecondaryCopied++;
+                            _secondaryMirrorIndex[item.RelPath] = new FileStamp { Length = item.Length, LastWriteTimeUtc = item.LastWriteTimeUtc };
                         }
                     }
                 }
                 catch { }
             }
 
-            // Remove files deleted from source
-            foreach (string existingFile in Directory.GetFiles(mirrorDir, "*", SearchOption.AllDirectories))
+            // Remove stale files from mirror & index
+            List<string> toRemove = new List<string>();
+            foreach (string relKey in _secondaryMirrorIndex.Keys)
             {
-                if (!expected.Contains(existingFile))
+                if (!expectedRel.Contains(relKey)) toRemove.Add(relKey);
+            }
+            foreach (string relKey in toRemove)
+            {
+                try
                 {
-                    try
-                    {
-                        File.Delete(existingFile);
-                        result.SecondaryRemoved++;
-                    }
-                    catch { }
+                    string stalePath = Path.Combine(mirrorDir, relKey);
+                    if (File.Exists(stalePath)) File.Delete(stalePath);
+                    _secondaryMirrorIndex.Remove(relKey);
+                    result.SecondaryRemoved++;
                 }
+                catch { }
             }
 
             result.SecondarySynced = true;
@@ -2756,11 +2964,11 @@ namespace AntigravityBackupManager
 
             if (_settings.IncludeBrain)
             {
-                CollectDirectory(Path.Combine(BackupCore.AntigravityRoot, "brain"), "brain", list);
+                CollectDirectory(Path.Combine(BackupCore.AntigravityRoot, "brain"), "brain", _settings.ExcludeHeavyCaches, list);
             }
             if (_settings.IncludeConversations)
             {
-                CollectDirectory(Path.Combine(BackupCore.AntigravityRoot, "conversations"), "conversations", list);
+                CollectDirectory(Path.Combine(BackupCore.AntigravityRoot, "conversations"), "conversations", false, list);
             }
             if (_settings.IncludeStateFiles)
             {
@@ -2797,7 +3005,7 @@ namespace AntigravityBackupManager
             return list;
         }
 
-        private static void CollectDirectory(string rootDir, string relPrefix, List<SourceFileEntry> list)
+        private static void CollectDirectory(string rootDir, string relPrefix, bool excludeCaches, List<SourceFileEntry> list)
         {
             if (!Directory.Exists(rootDir)) return;
             Stack<string> dirs = new Stack<string>();
@@ -2806,9 +3014,14 @@ namespace AntigravityBackupManager
             while (dirs.Count > 0)
             {
                 string current = dirs.Pop();
+                if (excludeCaches && BackupCore.IsExcludedCacheSubdir(current)) continue;
                 try
                 {
-                    foreach (string sub in Directory.GetDirectories(current)) dirs.Push(sub);
+                    foreach (string sub in Directory.GetDirectories(current))
+                    {
+                        if (excludeCaches && BackupCore.IsExcludedCacheSubdir(sub)) continue;
+                        dirs.Push(sub);
+                    }
                     foreach (string file in Directory.GetFiles(current))
                     {
                         try
@@ -2831,11 +3044,13 @@ namespace AntigravityBackupManager
             }
         }
 
-        private static bool HasChangesComparedToSnapshot(List<SourceFileEntry> sourceFiles, string prevSnapDir)
+        private static Dictionary<string, FileStamp> BuildDirectoryIndex(string rootDir)
         {
-            int prevCount = 0;
+            Dictionary<string, FileStamp> idx = new Dictionary<string, FileStamp>(StringComparer.OrdinalIgnoreCase);
+            if (!Directory.Exists(rootDir)) return idx;
+
             Stack<string> dirs = new Stack<string>();
-            dirs.Push(prevSnapDir);
+            dirs.Push(rootDir);
             while (dirs.Count > 0)
             {
                 string d = dirs.Pop();
@@ -2844,28 +3059,32 @@ namespace AntigravityBackupManager
                     foreach (string sub in Directory.GetDirectories(d)) dirs.Push(sub);
                     foreach (string f in Directory.GetFiles(d))
                     {
-                        if (!string.Equals(Path.GetFileName(f), BackupCore.MetaFileName, StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(Path.GetFileName(f), BackupCore.MetaFileName, StringComparison.OrdinalIgnoreCase)) continue;
+                        try
                         {
-                            prevCount++;
+                            FileInfo fi = new FileInfo(f);
+                            string rel = f.Substring(rootDir.Length).TrimStart('\\');
+                            idx[rel] = new FileStamp { Length = fi.Length, LastWriteTimeUtc = fi.LastWriteTimeUtc };
                         }
+                        catch { }
                     }
                 }
-                catch { return true; }
+                catch { }
             }
+            return idx;
+        }
 
-            if (prevCount != sourceFiles.Count) return true;
+        private static bool HasChangesComparedToIndex(List<SourceFileEntry> sourceFiles, Dictionary<string, FileStamp> prevIndex)
+        {
+            if (prevIndex == null) return true;
+            if (prevIndex.Count != sourceFiles.Count) return true;
 
             foreach (SourceFileEntry item in sourceFiles)
             {
-                try
-                {
-                    string prevFile = Path.Combine(prevSnapDir, item.RelPath);
-                    if (!File.Exists(prevFile)) return true;
-                    FileInfo p = new FileInfo(prevFile);
-                    if (p.Length != item.Length) return true;
-                    if (Math.Abs((item.LastWriteTimeUtc - p.LastWriteTimeUtc).TotalSeconds) > 2.0) return true;
-                }
-                catch { return true; }
+                FileStamp prev;
+                if (!prevIndex.TryGetValue(item.RelPath, out prev)) return true;
+                if (prev.Length != item.Length) return true;
+                if (Math.Abs((item.LastWriteTimeUtc - prev.LastWriteTimeUtc).TotalSeconds) > 2.0) return true;
             }
 
             return false;
@@ -3111,6 +3330,7 @@ namespace AntigravityBackupManager
             }
 
             _disposing = true;
+            DisposeFileWatchers();
             if (_uiTimer != null) _uiTimer.Stop();
             if (_trayIcon != null)
             {
