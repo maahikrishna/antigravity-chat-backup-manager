@@ -1,0 +1,22 @@
+# Build outputs & binaries
+dist/
+bin/
+obj/
+*.exe
+*.pdb
+
+# User runtime config, logs, and backup data
+backup_settings.json
+backup_manager.log
+snapshot_*/
+brain_backup_*/
+Latest/
+*.zip
+*.zip.tmp
+.snapshot_meta.json
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
